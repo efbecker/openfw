@@ -511,7 +511,9 @@ setup_postgres() {
 # OpenFW (gerado pelo install.sh)
 listen_addresses = 'localhost'         # o pareamento HA adiciona o IP da HA/SYNC
 password_encryption = scram-sha-256
-ssl = on
+# TLS (ssl = on) só é ligado no pareamento HA, com ssl_cert_file/ssl_key_file explícitos
+# da CA interna. Ligar aqui quebra o start quando o cluster foi criado sem o
+# certificado snakeoil (o postgresql.conf fica sem ssl_cert_file).
 wal_level = replica
 max_wal_senders = 5
 max_replication_slots = 5
@@ -528,7 +530,17 @@ EOF
     [[ -f "$conf_dir/pg_ident.conf.dist" ]] || cp -a "$conf_dir/pg_ident.conf" "$conf_dir/pg_ident.conf.dist"
     install -m 0640 -o postgres -g postgres "$tpl/pg_hba.openfw.conf"   "$conf_dir/pg_hba.conf"
     install -m 0640 -o postgres -g postgres "$tpl/pg_ident.openfw.conf" "$conf_dir/pg_ident.conf"
-    systemctl restart "postgresql@${ver}-main"
+    if ! systemctl restart "postgresql@${ver}-main"; then
+        warn "PostgreSQL não subiu com a configuração do OpenFW. Diagnóstico:"
+        journalctl -u "postgresql@${ver}-main" -n 20 --no-pager >&2 || true
+        tail -n 20 "/var/log/postgresql/postgresql-${ver}-main.log" >&2 2>/dev/null || true
+        warn "Restaurando a configuração original do PostgreSQL."
+        rm -f "$conf_dir/conf.d/90-openfw.conf"
+        cp -a "$conf_dir/pg_hba.conf.dist"   "$conf_dir/pg_hba.conf"
+        cp -a "$conf_dir/pg_ident.conf.dist" "$conf_dir/pg_ident.conf"
+        systemctl restart "postgresql@${ver}-main" || true
+        die "Falha ao reiniciar postgresql@${ver}-main com a configuração do OpenFW (detalhes acima)."
+    fi
 
     # Roles: grupos são criados pela migration; aqui só os logins e o dono.
     pg_exec -d postgres <<'SQL'
