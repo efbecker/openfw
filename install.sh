@@ -107,6 +107,17 @@ confirm() {
 }
 
 # ----------------------------------------------------------------------------
+# Permissões: o script roda com umask 027 (arquivos 0640 root:root). Todo arquivo
+# lido por outro usuário (postgres, www-data, openfw-web) ou que é config pública
+# do sistema precisa de dono/modo explícitos via fix_perms.
+# ----------------------------------------------------------------------------
+fix_perms() {   # fix_perms modo dono:grupo arquivo...
+    local mode="$1" owner="$2"; shift 2
+    chown "$owner" "$@"
+    chmod "$mode" "$@"
+}
+
+# ----------------------------------------------------------------------------
 # Validação IPv4 em bash puro (antes de instalar qualquer pacote)
 # ----------------------------------------------------------------------------
 ip4_to_int() {
@@ -420,7 +431,9 @@ setup_users_and_dirs() {
     install -d -m 0750 -o root -g "$WEB_USER"    "$ETC_DIR"
     install -d -m 0700 -o root -g root           "$ETC_DIR/secrets"
     install -d -m 0750 -o root -g ssl-cert       "$ETC_DIR/tls"
-    install -d -m 0750 -o root -g root           /var/lib/openfw /var/lib/openfw/geoip /var/lib/openfw/snapshots
+    # /var/lib/openfw precisa ser atravessável pelo www-data (desafio ACME HTTP-01).
+    install -d -m 0755 -o root -g root           /var/lib/openfw
+    install -d -m 0750 -o root -g root           /var/lib/openfw/geoip /var/lib/openfw/snapshots
     install -d -m 0755 -o root -g root           /var/lib/openfw/acme/.well-known/acme-challenge
     install -d -m 0750 -o root -g adm            "$LOG_DIR"
     ok "Usuário ${WEB_USER} e diretórios prontos"
@@ -437,6 +450,9 @@ fetch_code() {
         git clone -q --depth 1 --branch "$OPENFW_REF" "https://github.com/${OPENFW_REPO}.git" "$dest.tmp"
         mv "$dest.tmp" "$dest"
     fi
+    # Código é público e precisa ser lido por openfw-web (backend) e www-data (estáticos).
+    chown -R root:root "$dest"
+    chmod -R u=rwX,go=rX "$dest"
     # TODO(fase 2): verificar assinatura da tag (minisign) antes de ativar.
     ln -sfn "$dest" "$INSTALL_ROOT/current.new" && mv -Tf "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current"
     OPENFW_COMMIT="$(git -C "$dest" rev-parse HEAD)"
@@ -523,6 +539,7 @@ hot_standby_feedback = on
 log_connections = on
 log_disconnections = on
 EOF
+    fix_perms 0644 postgres:postgres "$conf_dir/conf.d/90-openfw.conf"
 
     # pg_hba/pg_ident: substitui os arquivos da distro (backup único na primeira vez).
     local tpl="$INSTALL_ROOT/current/templates/postgresql"
@@ -636,6 +653,7 @@ iface $HA_IF inet static
     address $HA_SYNC_IP
     mtu 1500
 EOF
+    fix_perms 0644 root:root "$f"
     grep -qE '^\s*source(-directory)?\s+/etc/network/interfaces\.d' /etc/network/interfaces 2>/dev/null \
         || echo 'source /etc/network/interfaces.d/*' >>/etc/network/interfaces
     if ! ip -4 -o addr show dev "$HA_IF" | grep -q " ${HA_SYNC_IP%/*}/"; then
@@ -672,8 +690,10 @@ net.netfilter.nf_conntrack_tcp_loose = 0
 # keepalived: permite bind em VIP que ainda não está neste nó
 net.ipv4.ip_nonlocal_bind = 1
 EOF
+    fix_perms 0644 root:root /etc/sysctl.d/90-openfw.conf
     modprobe nf_conntrack 2>/dev/null || true
     echo nf_conntrack >/etc/modules-load.d/openfw.conf
+    fix_perms 0644 root:root /etc/modules-load.d/openfw.conf
     sysctl -q --system
     ok "sysctl aplicado"
 }
@@ -712,6 +732,7 @@ setup_apache() {
         -e "s|@@KEY_FILE@@|$ETC_DIR/tls/openfw.key|g" \
         -e "s|@@BACKEND@@|$BACKEND_ADDR|g" \
         "$INSTALL_ROOT/current/templates/apache/openfw.conf" >/etc/apache2/sites-available/openfw.conf.new
+    fix_perms 0644 root:root /etc/apache2/sites-available/openfw.conf.new
 
     mv /etc/apache2/sites-available/openfw.conf /etc/apache2/sites-available/openfw.conf.bak 2>/dev/null || true
     mv /etc/apache2/sites-available/openfw.conf.new /etc/apache2/sites-available/openfw.conf
