@@ -234,15 +234,31 @@ detect_nics() {
     done
     echo
 
-    # Interface por onde chega a sessão SSH atual: sugerida como LAN/MGMT e protegida pelo anti-lockout.
-    SSH_CLIENT_IP=""
-    SSH_IF=""
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        SSH_CLIENT_IP="${SSH_CONNECTION%% *}"
+    detect_ssh_clients
+}
+
+# Sessões SSH ativas: sugeridas como LAN/MGMT e protegidas pelo anti-lockout.
+# Não dá para confiar em $SSH_CONNECTION: o sudo remove essa variável do ambiente.
+# Por isso lemos as conexões estabelecidas na porta local do sshd.
+SSH_CLIENT_IPS=()
+SSH_CLIENT_IP=""
+SSH_IF=""
+detect_ssh_clients() {
+    local ports peer ip
+    ports="$(ss -Htlnp 2>/dev/null | awk '/"sshd/ {n=split($4,a,":"); print a[n]}' | sort -u | paste -sd' ' - || true)"
+    [[ -n "$ports" ]] || ports="22"
+    local p filter=""
+    for p in $ports; do filter+="${filter:+ or }sport = :$p"; done
+    while read -r peer; do
+        ip="${peer%:*}"; ip="${ip#[}"; ip="${ip%]}"; ip="${ip#::ffff:}"
+        valid_ip4 "$ip" || continue
+        [[ " ${SSH_CLIENT_IPS[*]} " == *" $ip "* ]] || SSH_CLIENT_IPS+=("$ip")
+    done < <(ss -Htn state established "( $filter )" 2>/dev/null | awk '{print $4}' || true)
+    SSH_PORTS="$ports"
+    if (( ${#SSH_CLIENT_IPS[@]} > 0 )); then
+        SSH_CLIENT_IP="${SSH_CLIENT_IPS[0]}"
         SSH_IF="$(ip -o route get "$SSH_CLIENT_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' || true)"
-        if [[ -n "$SSH_IF" ]]; then
-            warn "Sessão SSH atual vem de ${SSH_CLIENT_IP} pela interface ${SSH_IF}. Ela continuará liberada."
-        fi
+        warn "Sessões SSH ativas de: ${SSH_CLIENT_IPS[*]} (interface ${SSH_IF:-?}). Elas continuarão liberadas."
     fi
 }
 
@@ -686,7 +702,6 @@ net.ipv4.conf.all.log_martians = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.netfilter.nf_conntrack_max = 262144
-net.netfilter.nf_conntrack_tcp_loose = 0
 # keepalived: permite bind em VIP que ainda não está neste nó
 net.ipv4.ip_nonlocal_bind = 1
 EOF
@@ -764,14 +779,21 @@ setup_bootstrap_firewall() {
         echo ":OUTPUT ACCEPT [0:0]"
         echo "-A INPUT -i lo -j ACCEPT"
         echo "-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-        echo "-A INPUT -m conntrack --ctstate INVALID -j DROP"
         echo "-A INPUT -p icmp --icmp-type echo-request -m limit --limit 10/second -j ACCEPT"
         for admin_if in "$LAN_IF" ${MGMT_IF:+"$MGMT_IF"}; do
             echo "-A INPUT -i $admin_if -p tcp -m multiport --dports 22,80,443 -m comment --comment openfw-anti-lockout -j ACCEPT"
         done
-        if [[ -n "$SSH_CLIENT_IP" ]]; then
-            echo "-A INPUT -s $SSH_CLIENT_IP/32 -p tcp --dport 22 -m comment --comment openfw-installer-ssh -j ACCEPT"
-        fi
+        # Sessões SSH ativas do instalador: liberadas antes do DROP de INVALID, porque uma
+        # conexão aberta antes do conntrack carregar pode não ser vista como ESTABLISHED.
+        local ip p
+        for ip in "${SSH_CLIENT_IPS[@]}"; do
+            for p in ${SSH_PORTS:-22}; do
+                echo "-A INPUT -s $ip/32 -p tcp --dport $p -m comment --comment openfw-installer-ssh -j ACCEPT"
+            done
+            # Mesma origem acessa o painel, mesmo que chegue pela WAN (comum em laboratório).
+            echo "-A INPUT -s $ip/32 -p tcp --dport 443 -m comment --comment openfw-installer-admin -j ACCEPT"
+        done
+        echo "-A INPUT -m conntrack --ctstate INVALID -j DROP"
         if [[ "$MODE" == "ha" ]]; then
             echo "-A INPUT -i $HA_IF -s $HA_PEER_IP/32 -m comment --comment openfw-ha-sync -j ACCEPT"
             echo "-A INPUT -i $WAN_IF -p vrrp -j ACCEPT"
@@ -790,10 +812,36 @@ setup_bootstrap_firewall() {
         echo "COMMIT"
     } >"$f"
 
-    iptables-save >/var/lib/openfw/snapshots/pre-install.v4
+    local snap=/var/lib/openfw/snapshots/pre-install.v4 open=/var/lib/openfw/snapshots/rollback-open.v4
+    [[ -s "$snap" ]] || iptables-save >"$snap"   # guarda só o estado original da primeira execução
+    printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n' >"$open"
     iptables-restore --test <"$f" || die "Política base inválida (iptables-restore --test falhou). Nada foi alterado."
+
+    # Dead Man's Switch do próprio instalador: se a sessão cair e ninguém confirmar,
+    # o systemd abre o firewall de novo em 120 s.
+    systemctl stop openfw-bootstrap-rollback.timer >/dev/null 2>&1 || true
+    systemctl reset-failed openfw-bootstrap-rollback.service >/dev/null 2>&1 || true
+    systemd-run --quiet --unit=openfw-bootstrap-rollback --on-active=120 \
+        /usr/sbin/iptables-restore "$open"
     iptables-restore <"$f"
-    ok "Política base aplicada; snapshot anterior em /var/lib/openfw/snapshots/pre-install.v4"
+
+    if [[ "$UNATTENDED" == "1" ]]; then
+        systemctl stop openfw-bootstrap-rollback.timer >/dev/null 2>&1 || true
+        ok "Política base aplicada"
+        return
+    fi
+    local ans=""
+    echo "  Política base aplicada. Se você está lendo isto, sua sessão sobreviveu."
+    read -r -t 60 -p "  Confirme digitando 's' em até 60 s (sem resposta = reverter em 120 s): " ans </dev/tty || true
+    echo
+    if [[ "${ans,,}" =~ ^(s|sim|y|yes)$ ]]; then
+        systemctl stop openfw-bootstrap-rollback.timer >/dev/null 2>&1 || true
+        ok "Política base confirmada; snapshot original em $snap"
+    else
+        iptables-restore "$open"
+        systemctl stop openfw-bootstrap-rollback.timer >/dev/null 2>&1 || true
+        warn "Sem confirmação: firewall revertido para ACCEPT. Rode o instalador de novo pela LAN ou pelo console."
+    fi
 }
 
 # ----------------------------------------------------------------------------
