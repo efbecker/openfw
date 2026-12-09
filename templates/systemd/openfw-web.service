@@ -1,0 +1,47 @@
+[Unit]
+Description=OpenFW web/API backend (unprivileged)
+After=network-online.target postgresql.service openfwd.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=exec
+User=openfw-web
+Group=openfw-web
+WorkingDirectory=/opt/openfw/current/web
+Environment=PYTHONPATH=/opt/openfw/current/web
+Environment=OPENFW_CONFIG=/etc/openfw/openfw.conf
+ExecStart=/usr/bin/python3 -m uvicorn openfw_web.main:app --host 127.0.0.1 --port 8080 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-server-header
+Restart=on-failure
+RestartSec=2
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+ReadOnlyPaths=/etc/openfw
+InaccessiblePaths=/etc/openfw/secrets/master.key
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

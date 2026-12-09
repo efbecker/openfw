@@ -1,0 +1,41 @@
+[Unit]
+Description=OpenFW privileged configuration daemon
+Documentation=https://github.com/efbecker/openfw/blob/main/docs/architecture.md
+After=network-pre.target postgresql.service
+Before=network-online.target
+Wants=network-pre.target
+Requires=postgresql.service
+
+[Service]
+Type=notify
+User=root
+WorkingDirectory=/opt/openfw/current/daemon
+Environment=PYTHONPATH=/opt/openfw/current/daemon:/opt/openfw/current/web
+Environment=OPENFW_CONFIG=/etc/openfw/openfw.conf
+# No boot, aplica sempre a revisão is_last_known_good antes de liberar a rede.
+ExecStart=/usr/bin/python3 -m openfwd --boot
+Restart=always
+RestartSec=2
+WatchdogSec=30
+RuntimeDirectory=openfw
+RuntimeDirectoryMode=0750
+StateDirectory=openfw
+LogsDirectory=openfw
+
+# Root é necessário (iptables, ipset, ip, wg, swanctl, systemctl reload), mas limitado:
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_SYS_MODULE CAP_SETUID CAP_SETGID
+NoNewPrivileges=no
+ProtectSystem=strict
+ReadWritePaths=/etc/openfw -/etc/apache2/sites-available -/etc/swanctl -/etc/wireguard -/etc/keepalived -/etc/conntrackd -/etc/ulogd.conf -/etc/letsencrypt -/etc/freeradius /var/lib/openfw /var/log/openfw /run
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
